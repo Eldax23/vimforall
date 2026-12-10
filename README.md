@@ -67,7 +67,6 @@ binds {
 --grid           start in grid mode
 --instant        always click as soon as a label is typed
 --cell <PX>      grid cell size in logical pixels (default 48)
---merge <PX>     join shapes closer than this into one target (default 14; 8 = one label per word)
 --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
 --dump <FILE>    save a PNG of the screen with detected targets outlined, then exit
 ```
