@@ -71,6 +71,8 @@ OPTIONS:
   --grid           start in grid mode instead of hint mode
   --instant        always click as soon as a label is typed
   --cell <PX>      grid cell size in logical pixels (default 48)
+  --merge <PX>     join shapes closer than this into one target (default 14;
+                   8 = one label per word)
   --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
   --dump <FILE>    save a PNG of the screen with detected targets and exit
   -h, --help       show this help
@@ -86,6 +88,7 @@ struct Opts {
     grid: bool,
     instant: bool,
     cell: f64,
+    merge: f64,
     alphabet: Vec<char>,
     dump: Option<String>,
 }
@@ -95,6 +98,7 @@ fn parse_args() -> Result<Opts> {
         grid: false,
         instant: false,
         cell: 48.0,
+        merge: 14.0,
         alphabet: targets::DEFAULT_ALPHABET.chars().collect(),
         dump: None,
     };
@@ -104,6 +108,7 @@ fn parse_args() -> Result<Opts> {
             "--grid" => opts.grid = true,
             "--instant" => opts.instant = true,
             "--cell" => opts.cell = args.next().context("--cell needs a value")?.parse()?,
+            "--merge" => opts.merge = args.next().context("--merge needs a value")?.parse()?,
             "--dump" => opts.dump = Some(args.next().context("--dump needs a file")?),
             "--alphabet" => {
                 let s = args.next().context("--alphabet needs a value")?;
@@ -316,7 +321,7 @@ fn detect_targets(
         return Ok(());
     };
     let scale = shot.w as f64 / lw.max(1) as f64;
-    let rects = detect::detect(&detect::Gray { data: &shot.gray, w: shot.w, h: shot.h }, scale);
+    let rects = detect::detect(&detect::Gray { data: &shot.gray, w: shot.w, h: shot.h }, scale, app.opts.merge);
     let logical: Vec<_> = rects
         .iter()
         .map(|r| (r.x as f64 / scale, r.y as f64 / scale, r.w as f64 / scale, r.h as f64 / scale))

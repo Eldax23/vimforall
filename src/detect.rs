@@ -25,7 +25,9 @@ pub struct Gray<'a> {
 }
 
 /// `scale` = physical pixels per logical pixel; thresholds are tuned in logical pixels.
-pub fn detect(img: &Gray, scale: f64) -> Vec<Rect> {
+/// Shapes closer than `merge` logical pixels horizontally become one target
+/// (~8 joins letters into words, ~14 joins words into phrases).
+pub fn detect(img: &Gray, scale: f64, merge: f64) -> Vec<Rect> {
     let (w, h) = (img.w, img.h);
     if w < 2 || h < 2 {
         return vec![];
@@ -46,10 +48,11 @@ pub fn detect(img: &Gray, scale: f64) -> Vec<Rect> {
     }
 
     // 2. Dilate: wide horizontally (join letters/words), narrow vertically (keep lines apart).
-    let dil = dilate_v(&dilate_h(&edge, w, h, px(4.0)), w, h, px(1.5));
+    //    Each side grows by half the gap, so gaps up to `merge` close.
+    let dil = dilate_v(&dilate_h(&edge, w, h, px(merge / 2.0)), w, h, px(1.5));
 
     // 3. Connected components over the dilated mask; bbox from real edge pixels only.
-    let (min_side, max_h, max_w) = (px(5.0) as i32, px(70.0) as i32, px(520.0) as i32);
+    let (min_side, max_h, max_w) = (px(5.0) as i32, px(70.0) as i32, px(1400.0) as i32);
     let mut seen = vec![false; w * h];
     let mut stack = Vec::new();
     let mut boxes = Vec::new();
@@ -189,7 +192,7 @@ mod tests {
         let mut img = canvas(w, h);
         fill(&mut img, w, 20, 20, 40, 12, 220); // "word"
         fill(&mut img, w, 200, 120, 16, 16, 220); // "icon"
-        let r = detect(&Gray { data: &img, w, h }, 1.0);
+        let r = detect(&Gray { data: &img, w, h }, 1.0, 8.0);
         assert_eq!(r.len(), 2, "{r:?}");
         assert!(r[0].x <= 20 && r[0].y <= 20);
     }
@@ -201,7 +204,7 @@ mod tests {
         for i in 0..5 {
             fill(&mut img, w, 20 + i * 9, 40, 6, 12, 220);
         }
-        let r = detect(&Gray { data: &img, w, h }, 1.0);
+        let r = detect(&Gray { data: &img, w, h }, 1.0, 8.0);
         assert_eq!(r.len(), 1, "{r:?}");
     }
 
@@ -216,9 +219,19 @@ mod tests {
         fill(&mut img, w, 100, 40, 1, 31, 220);
         fill(&mut img, w, 219, 40, 1, 31, 220);
         fill(&mut img, w, 140, 50, 30, 10, 220);
-        let r = detect(&Gray { data: &img, w, h }, 1.0);
+        let r = detect(&Gray { data: &img, w, h }, 1.0, 8.0);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!((r[0].w - 120).abs() <= 1, "{r:?}");
+    }
+
+    #[test]
+    fn words_merge_into_phrase_only_with_bigger_merge() {
+        let (w, h) = (400, 100);
+        let mut img = canvas(w, h);
+        fill(&mut img, w, 20, 40, 40, 12, 220);
+        fill(&mut img, w, 70, 40, 40, 12, 220); // 10px gap
+        assert_eq!(detect(&Gray { data: &img, w, h }, 1.0, 8.0).len(), 2);
+        assert_eq!(detect(&Gray { data: &img, w, h }, 1.0, 14.0).len(), 1);
     }
 
     #[test]
@@ -231,7 +244,7 @@ mod tests {
                 img[y * w + x] = if (x * 7 + y * 13) % 3 == 0 { 250 } else { 0 };
             }
         }
-        let r = detect(&Gray { data: &img, w, h }, 1.0);
+        let r = detect(&Gray { data: &img, w, h }, 1.0, 8.0);
         assert!(r.is_empty(), "{r:?}");
     }
 }
