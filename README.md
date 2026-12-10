@@ -66,7 +66,10 @@ binds {
 
 **Scroll mode** (`--scroll`, or `s` in refine mode)
 
-Pick a spot with a label (or `Space` for where the pointer is), then:
+`--scroll` scrolls the main area right away (the middle of the screen, i.e. the page or
+app you're looking at). To scroll something else, like a sidebar or a chat panel, press `p`
+and pick it with a label (or `Space` for where the pointer is). `--scroll-pick` starts
+with picking.
 
 | Key | Action |
 | --- | --- |
@@ -75,7 +78,7 @@ Pick a spot with a label (or `Space` for where the pointer is), then:
 | `h` / `l` | scroll left / right |
 | `d` / `u` | half page down / up |
 | `gg` / `G` | top / bottom |
-| `Backspace` | pick another spot |
+| `p` / `Backspace` | pick a different spot to scroll |
 | `Esc` / `q` | quit |
 
 The overlay lets the mouse through while you scroll, so you see the window move live.
@@ -84,7 +87,8 @@ The overlay lets the mouse through while you scroll, so you see the window move 
 
 ```
 --grid           start in grid mode
---scroll         pick a spot, then scroll there with the keyboard
+--scroll         scroll the main area (screen center) with the keyboard
+--scroll-pick    like --scroll, but pick the spot to scroll first
 --instant        always click as soon as a label is typed
 --cell <PX>      grid cell size in logical pixels (default 48)
 --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)

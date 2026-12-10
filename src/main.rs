@@ -79,7 +79,8 @@ USAGE: vimforall [OPTIONS]
 
 OPTIONS:
   --grid           start in grid mode instead of hint mode
-  --scroll         pick a spot, then scroll there with the keyboard
+  --scroll         scroll the main area (screen center) with the keyboard
+  --scroll-pick    like --scroll, but pick the spot to scroll first
   --instant        always click as soon as a label is typed
   --cell <PX>      grid cell size in logical pixels (default 48)
   --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
@@ -94,11 +95,13 @@ KEYS (refine):  hjkl nudge, HJKL nudge 2px, Space/Enter/f left click,
                 r right click, m middle click, d double click,
                 s scroll here, Backspace back, Esc quit
 KEYS (scroll):  j/k down/up, h/l left/right, d/u half page, gg/G top/bottom,
-                Backspace pick another spot, Esc/q quit";
+                p (or Backspace) pick a different spot, Esc/q quit";
 
 struct Opts {
     grid: bool,
     scroll: bool,
+    /// With `scroll`: choose the spot first instead of using the screen center.
+    scroll_pick: bool,
     instant: bool,
     cell: f64,
     alphabet: Vec<char>,
@@ -109,6 +112,7 @@ fn parse_args() -> Result<Opts> {
     let mut opts = Opts {
         grid: false,
         scroll: false,
+        scroll_pick: false,
         instant: false,
         cell: 48.0,
         alphabet: targets::DEFAULT_ALPHABET.chars().collect(),
@@ -119,6 +123,10 @@ fn parse_args() -> Result<Opts> {
         match a.as_str() {
             "--grid" => opts.grid = true,
             "--scroll" => opts.scroll = true,
+            "--scroll-pick" => {
+                opts.scroll = true;
+                opts.scroll_pick = true;
+            }
             "--instant" => opts.instant = true,
             "--cell" => opts.cell = args.next().context("--cell needs a value")?.parse()?,
             "--dump" => opts.dump = Some(args.next().context("--dump needs a file")?),
@@ -592,7 +600,7 @@ impl App {
                 use wl_pointer::Axis::{HorizontalScroll as H, VerticalScroll as V};
                 let mut g = false;
                 match (ev.keysym, ch) {
-                    (Keysym::BackSpace, _) => {
+                    (Keysym::BackSpace, _) | (_, Some('p')) => {
                         self.mode = Mode::Select;
                         self.typed.clear();
                     }
@@ -676,7 +684,7 @@ impl App {
                 cv.clear(0);
                 let r = 4.0 * s;
                 cv.rounded_rect(x * s - r, y * s - r, r * 2.0, r * 2.0, r, SCROLL_DOT);
-                let help = "SCROLL   j/k · h/l · d/u · gg/G · bksp move · esc quit";
+                let help = "SCROLL   j/k · h/l · d/u · gg/G · p pick spot · esc quit";
                 let tw = text.width(help, font_px) as f64;
                 let pad = 7.0 * s;
                 let bx = bw as f64 - tw - pad * 2.0 - 16.0 * s;
@@ -781,8 +789,15 @@ impl LayerShellHandler for App {
             self.height = h;
             self.rebuild_targets();
         }
+        let first = !self.configured;
         self.configured = true;
-        self.draw();
+        if first && self.opts.scroll && !self.opts.scroll_pick {
+            // Default scroll target: the middle of the screen, i.e. the main content
+            // of the focused window (niri keeps the focused column on screen).
+            self.enter_scroll(self.width as f64 / 2.0, self.height as f64 / 2.0);
+        } else {
+            self.draw();
+        }
     }
 }
 
