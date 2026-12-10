@@ -3,11 +3,12 @@ mod detect;
 mod render;
 mod targets;
 
-use std::time::Duration;
+use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     delegate_registry,
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
@@ -16,6 +17,7 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
     },
     shell::{
         WaylandSurface,
@@ -40,7 +42,10 @@ use wayland_protocols::wp::{
 };
 use wayland_protocols_wlr::{
     screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-    virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    virtual_pointer::v1::client::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    },
 };
 
 use capture::{CaptureState, FrameData};
@@ -61,6 +66,11 @@ const LABEL_TYPED: u32 = 0xff_a08c50;
 const CROSS: u32 = 0xdd_f38ba8;
 const HELP_BG: u32 = 0xe6_1e1e2e;
 const HELP_FG: u32 = 0xff_cdd6f4;
+const SCROLL_DOT: u32 = 0xdd_89b4fa;
+
+// Key repeat for nudging/scrolling (the compositor only reports key down/up).
+const REPEAT_DELAY: Duration = Duration::from_millis(220);
+const REPEAT_INTERVAL: Duration = Duration::from_millis(35);
 
 const USAGE: &str = "\
 vimforall - click anything with the keyboard
@@ -69,6 +79,7 @@ USAGE: vimforall [OPTIONS]
 
 OPTIONS:
   --grid           start in grid mode instead of hint mode
+  --scroll         pick a spot, then scroll there with the keyboard
   --instant        always click as soon as a label is typed
   --cell <PX>      grid cell size in logical pixels (default 48)
   --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
@@ -76,14 +87,18 @@ OPTIONS:
   -h, --help       show this help
 
 KEYS (hints):   type a label to click it, last letter UPPERCASE to refine first,
+                Space uses the current pointer position,
                 Tab switches to grid, Backspace undo, Esc quit
 KEYS (grid):    type a label to jump there and refine, UPPERCASE last letter clicks
 KEYS (refine):  hjkl nudge, HJKL nudge 2px, Space/Enter/f left click,
                 r right click, m middle click, d double click,
-                Backspace back, Esc quit";
+                s scroll here, Backspace back, Esc quit
+KEYS (scroll):  j/k down/up, h/l left/right, d/u half page, gg/G top/bottom,
+                Backspace pick another spot, Esc/q quit";
 
 struct Opts {
     grid: bool,
+    scroll: bool,
     instant: bool,
     cell: f64,
     alphabet: Vec<char>,
@@ -93,6 +108,7 @@ struct Opts {
 fn parse_args() -> Result<Opts> {
     let mut opts = Opts {
         grid: false,
+        scroll: false,
         instant: false,
         cell: 48.0,
         alphabet: targets::DEFAULT_ALPHABET.chars().collect(),
@@ -102,6 +118,7 @@ fn parse_args() -> Result<Opts> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--grid" => opts.grid = true,
+            "--scroll" => opts.scroll = true,
             "--instant" => opts.instant = true,
             "--cell" => opts.cell = args.next().context("--cell needs a value")?.parse()?,
             "--dump" => opts.dump = Some(args.next().context("--dump needs a file")?),
@@ -135,6 +152,8 @@ enum Kind {
 enum Mode {
     Select,
     Refine { x: f64, y: f64 },
+    /// Wheel events go to (x, y); the overlay lets the pointer through.
+    Scroll { x: f64, y: f64, pending_g: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -191,6 +210,12 @@ fn run() -> Result<()> {
         viewport: None,
         fscale: None,
         keyboard: None,
+        pointer: None,
+        pointer_pos: None,
+        vptr: None,
+        empty_region: Region::new(&compositor).ok(),
+        held: None,
+        time_base: (0, Instant::now()),
         output: None,
         width: 0,
         height: 0,
@@ -202,7 +227,6 @@ fn run() -> Result<()> {
         targets: vec![],
         mode: Mode::Select,
         typed: String::new(),
-        last_time: 0,
         result: None,
         exit: false,
         opts,
@@ -239,6 +263,13 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    let vptr_mgr = vptr_mgr.expect("checked above");
+    app.vptr = Some(if vptr_mgr.version() >= 2 {
+        vptr_mgr.create_virtual_pointer_with_output(None, Some(&output), &qh, Noop)
+    } else {
+        vptr_mgr.create_virtual_pointer(None, &qh, Noop)
+    });
+
     let surface = compositor.create_surface(&qh);
     app.viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, Noop));
     if let (Some(m), Some(_)) = (&frac_mgr, &app.viewport) {
@@ -253,7 +284,15 @@ fn run() -> Result<()> {
     app.layer = Some(layer);
 
     while !app.exit {
-        queue.blocking_dispatch(&mut app)?;
+        let timeout = app.held.as_ref().map(|(_, at)| at.saturating_duration_since(Instant::now()));
+        dispatch_timeout(&mut queue, &mut app, timeout)?;
+        if let Some((ev, at)) = app.held.clone() {
+            if Instant::now() >= at && !app.exit {
+                app.held = Some((ev.clone(), at + REPEAT_INTERVAL));
+                app.on_key(&ev);
+            }
+        }
+        queue.flush()?;
     }
 
     let Some(click) = app.result else { return Ok(()) };
@@ -269,13 +308,8 @@ fn run() -> Result<()> {
     queue.roundtrip(&mut app)?;
     std::thread::sleep(Duration::from_millis(30));
 
-    let vptr_mgr = vptr_mgr.expect("checked above");
-    let vptr = if vptr_mgr.version() >= 2 {
-        vptr_mgr.create_virtual_pointer_with_output(None, app.output.as_ref(), &qh, Noop)
-    } else {
-        vptr_mgr.create_virtual_pointer(None, &qh, Noop)
-    };
-    let t = app.last_time;
+    let vptr = app.vptr.take().expect("created above");
+    let t = app.now_ms();
     let (w, h) = (app.width.max(1), app.height.max(1));
     let x = (click.x.round().max(0.0) as u32).min(w - 1);
     let y = (click.y.round().max(0.0) as u32).min(h - 1);
@@ -292,6 +326,30 @@ fn run() -> Result<()> {
     }
     vptr.destroy();
     queue.roundtrip(&mut app)?;
+    Ok(())
+}
+
+/// Like `blocking_dispatch`, but gives up waiting after `timeout`.
+fn dispatch_timeout(queue: &mut EventQueue<App>, app: &mut App, timeout: Option<Duration>) -> Result<()> {
+    queue.flush()?;
+    queue.dispatch_pending(app)?;
+    if let Some(guard) = queue.prepare_read() {
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = timeout.map_or(-1, |d| d.as_millis().clamp(0, i32::MAX as u128) as i32);
+        // SAFETY: one valid pollfd, count 1.
+        if unsafe { libc::poll(&mut pfd, 1, ms) } > 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    queue.dispatch_pending(app)?;
     Ok(())
 }
 
@@ -369,6 +427,16 @@ struct App {
     viewport: Option<WpViewport>,
     fscale: Option<WpFractionalScaleV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Pointer position over the overlay, in logical coordinates.
+    pointer_pos: Option<(f64, f64)>,
+    vptr: Option<ZwlrVirtualPointerV1>,
+    /// Lets pointer events through the overlay in scroll mode.
+    empty_region: Option<Region>,
+    /// Key being held for auto-repeat, and when it fires next.
+    held: Option<(KeyEvent, Instant)>,
+    /// Last real key event time (compositor ms) and when we got it.
+    time_base: (u32, Instant),
     output: Option<wl_output::WlOutput>,
     /// Logical size of the overlay.
     width: u32,
@@ -384,7 +452,6 @@ struct App {
     targets: Vec<Target>,
     mode: Mode,
     typed: String,
-    last_time: u32,
     result: Option<Click>,
     exit: bool,
     opts: Opts,
@@ -399,8 +466,51 @@ impl App {
         };
     }
 
+    /// Compositor-style millisecond timestamp for synthesized pointer events.
+    fn now_ms(&self) -> u32 {
+        let (base, at) = self.time_base;
+        base.wrapping_add(at.elapsed().as_millis() as u32)
+    }
+
+    /// Keys that auto-repeat while held in the current mode.
+    fn repeats(&self, ev: &KeyEvent) -> bool {
+        let ch = ev.utf8.as_deref().and_then(|s| s.chars().next());
+        match self.mode {
+            Mode::Select => false,
+            Mode::Refine { .. } => matches!(ch, Some('h' | 'j' | 'k' | 'l' | 'H' | 'J' | 'K' | 'L')),
+            Mode::Scroll { .. } => matches!(ch, Some('h' | 'j' | 'k' | 'l' | 'd' | 'u' | 'J' | 'K')),
+        }
+    }
+
+    fn enter_scroll(&mut self, x: f64, y: f64) {
+        self.mode = Mode::Scroll { x, y, pending_g: false };
+        // Commit the pass-through input region before moving the pointer,
+        // so the compositor gives pointer focus to the window underneath.
+        self.draw();
+        let t = self.now_ms();
+        let (w, h) = (self.width.max(1), self.height.max(1));
+        if let Some(v) = &self.vptr {
+            v.motion_absolute(t, (x.max(0.0) as u32).min(w - 1), (y.max(0.0) as u32).min(h - 1), w, h);
+            v.frame();
+        }
+    }
+
+    /// Sends `notches` wheel clicks (positive = down/right).
+    fn scroll(&mut self, axis: wl_pointer::Axis, notches: i32) {
+        let t = self.now_ms();
+        let Some(v) = &self.vptr else { return };
+        let mut left = notches;
+        while left != 0 {
+            // Small chunks: some apps cap how far a single event can scroll.
+            let n = left.clamp(-5, 5);
+            v.axis_source(wl_pointer::AxisSource::Wheel);
+            v.axis_discrete(t, axis, 15.0 * n as f64, n);
+            v.frame();
+            left -= n;
+        }
+    }
+
     fn on_key(&mut self, ev: &KeyEvent) {
-        self.last_time = ev.time;
         if ev.keysym == Keysym::Escape {
             self.exit = true;
             return;
@@ -415,11 +525,24 @@ impl App {
                     }
                 } else if ev.keysym == Keysym::BackSpace {
                     self.typed.pop();
+                } else if ev.keysym == Keysym::space {
+                    let (x, y) = self
+                        .pointer_pos
+                        .unwrap_or((self.width as f64 / 2.0, self.height as f64 / 2.0));
+                    if self.opts.scroll {
+                        self.enter_scroll(x, y);
+                    } else {
+                        self.mode = Mode::Refine { x, y };
+                    }
                 } else if let Some(c) = ch.filter(|c| self.opts.alphabet.contains(&c.to_ascii_lowercase())) {
                     self.typed.push(c.to_ascii_lowercase());
                     if !targets::has_prefix(&self.targets, &self.typed) {
                         self.typed.pop();
                     } else if let Some((x, y)) = targets::find(&self.targets, &self.typed).map(|t| t.center()) {
+                        if self.opts.scroll {
+                            self.enter_scroll(x, y);
+                            return;
+                        }
                         // Shift flips the default: hints click, grid refines.
                         let click_now = self.opts.instant
                             || (self.kind == Kind::Hints) != c.is_ascii_uppercase();
@@ -446,6 +569,10 @@ impl App {
                     (_, Some('r')) => self.click(x, y, BTN_RIGHT, 1),
                     (_, Some('m')) => self.click(x, y, BTN_MIDDLE, 1),
                     (_, Some('d')) => self.click(x, y, BTN_LEFT, 2),
+                    (_, Some('s')) => {
+                        self.enter_scroll(x, y);
+                        return;
+                    }
                     (_, Some('h')) => self.mode = mv(-big, 0.0),
                     (_, Some('l')) => self.mode = mv(big, 0.0),
                     (_, Some('k')) => self.mode = mv(0.0, -big),
@@ -459,6 +586,32 @@ impl App {
                 if let Mode::Refine { x, y } = &mut self.mode {
                     *x = x.clamp(0.0, self.width as f64 - 1.0);
                     *y = y.clamp(0.0, self.height as f64 - 1.0);
+                }
+            }
+            Mode::Scroll { pending_g, .. } => {
+                use wl_pointer::Axis::{HorizontalScroll as H, VerticalScroll as V};
+                let mut g = false;
+                match (ev.keysym, ch) {
+                    (Keysym::BackSpace, _) => {
+                        self.mode = Mode::Select;
+                        self.typed.clear();
+                    }
+                    (_, Some('q')) => self.exit = true,
+                    (_, Some('j')) => self.scroll(V, 1),
+                    (_, Some('k')) => self.scroll(V, -1),
+                    (_, Some('J')) => self.scroll(V, 3),
+                    (_, Some('K')) => self.scroll(V, -3),
+                    (_, Some('l')) => self.scroll(H, 1),
+                    (_, Some('h')) => self.scroll(H, -1),
+                    (_, Some('d')) => self.scroll(V, 5),
+                    (_, Some('u')) => self.scroll(V, -5),
+                    (_, Some('G')) => self.scroll(V, 200),
+                    (_, Some('g')) if pending_g => self.scroll(V, -200),
+                    (_, Some('g')) => g = true,
+                    _ => {}
+                }
+                if let Mode::Scroll { pending_g, .. } = &mut self.mode {
+                    *pending_g = g;
                 }
             }
         }
@@ -519,6 +672,18 @@ impl App {
                     cv.text(text, &t.label[n..], font_px, bx + pad_x + adv, by + pad_y, LABEL_FG);
                 }
             }
+            Mode::Scroll { x, y, .. } => {
+                cv.clear(0);
+                let r = 4.0 * s;
+                cv.rounded_rect(x * s - r, y * s - r, r * 2.0, r * 2.0, r, SCROLL_DOT);
+                let help = "SCROLL   j/k · h/l · d/u · gg/G · bksp move · esc quit";
+                let tw = text.width(help, font_px) as f64;
+                let pad = 7.0 * s;
+                let bx = bw as f64 - tw - pad * 2.0 - 16.0 * s;
+                let by = bh as f64 - th - pad * 2.0 - 16.0 * s;
+                cv.rounded_rect(bx, by, tw + pad * 2.0, th + pad * 2.0, 6.0 * s, HELP_BG);
+                cv.text(text, help, font_px, bx + pad, by + pad, HELP_FG);
+            }
             Mode::Refine { x, y } => {
                 cv.clear(0);
                 let (px, py) = (x * s, y * s);
@@ -526,7 +691,7 @@ impl App {
                 cv.rect(px.floor(), 0.0, s, bh as f64, CROSS & 0x60ffffff);
                 let r = 5.0 * s;
                 cv.rounded_rect(px - r, py - r, r * 2.0, r * 2.0, r, CROSS);
-                let help = "hjkl move · HJKL fine · space click · r right · m middle · d double · bksp back · esc quit";
+                let help = "hjkl move · HJKL fine · space click · r right · m middle · d double · s scroll · bksp back · esc quit";
                 let tw = text.width(help, font_px) as f64;
                 let pad = 8.0 * s;
                 let bx = (bw as f64 - tw) / 2.0 - pad;
@@ -537,6 +702,10 @@ impl App {
         }
 
         let surface = layer.wl_surface();
+        match (self.mode, &self.empty_region) {
+            (Mode::Scroll { .. }, Some(r)) => surface.set_input_region(Some(r.wl_region())),
+            _ => surface.set_input_region(None),
+        }
         surface.damage_buffer(0, 0, bw, bh);
         if let Some(vp) = &self.viewport {
             vp.set_destination(self.width as i32, self.height as i32);
@@ -626,11 +795,19 @@ impl SeatHandler for App {
         if cap == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self.seat_state.get_keyboard(qh, &seat, None).ok();
         }
+        if cap == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
     }
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Keyboard {
             if let Some(k) = self.keyboard.take() {
                 k.release();
+            }
+        }
+        if cap == Capability::Pointer {
+            if let Some(p) = self.pointer.take() {
+                p.release();
             }
         }
     }
@@ -641,15 +818,31 @@ impl KeyboardHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        self.time_base = (event.time, Instant::now());
+        self.held = self.repeats(&event).then(|| (event.clone(), Instant::now() + REPEAT_DELAY));
         self.on_key(&event);
     }
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
-        if matches!(self.mode, Mode::Refine { .. }) {
-            self.on_key(&event);
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.held.as_ref().is_some_and(|(h, _)| h.raw_code == event.raw_code) {
+            self.held = None;
         }
     }
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+}
+
+impl PointerHandler for App {
+    fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
+        let ours = self.layer.as_ref().map(|l| l.wl_surface().clone());
+        for e in events {
+            if Some(&e.surface) != ours.as_ref() {
+                continue;
+            }
+            if let PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } = e.kind {
+                self.pointer_pos = Some(e.position);
+            }
+        }
+    }
 }
 
 impl ShmHandler for App {

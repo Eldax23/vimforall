@@ -459,6 +459,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fontdue",
+ "libc",
  "png",
  "smithay-client-toolkit",
  "wayland-client",

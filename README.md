@@ -25,6 +25,7 @@ cargo install --path .
 binds {
     Mod+F { spawn "vimforall"; }
     Mod+Shift+F { spawn "vimforall" "--grid"; }
+    Mod+S { spawn "vimforall" "--scroll"; }
 }
 ```
 
@@ -36,6 +37,7 @@ binds {
 | --- | --- |
 | label (e.g. `as`) | left click it |
 | label with last letter uppercase (e.g. `aS`) | move there and enter refine mode |
+| `Space` | use the current pointer position (refine, or scroll with `--scroll`) |
 | `Tab` | switch to grid mode |
 | `Backspace` | undo a typed letter |
 | `Esc` | quit |
@@ -58,13 +60,31 @@ binds {
 | `r` | right click |
 | `m` | middle click |
 | `d` | double click |
+| `s` | scroll here |
 | `Backspace` | back |
 | `Esc` | quit |
+
+**Scroll mode** (`--scroll`, or `s` in refine mode)
+
+Pick a spot with a label (or `Space` for where the pointer is), then:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | scroll down / up (hold to repeat) |
+| `J` / `K` | scroll 3x faster |
+| `h` / `l` | scroll left / right |
+| `d` / `u` | half page down / up |
+| `gg` / `G` | top / bottom |
+| `Backspace` | pick another spot |
+| `Esc` / `q` | quit |
+
+The overlay lets the mouse through while you scroll, so you see the window move live.
 
 ## Options
 
 ```
 --grid           start in grid mode
+--scroll         pick a spot, then scroll there with the keyboard
 --instant        always click as soon as a label is typed
 --cell <PX>      grid cell size in logical pixels (default 48)
 --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
@@ -76,6 +96,5 @@ Set `VIMFORALL_DEBUG=1` to print capture/detection timing.
 ## Roadmap
 
 - use the accessibility tree (AT-SPI) where available for exact element bounds
-- scroll mode
 - drag (press, move, release)
 - multi-monitor selection
