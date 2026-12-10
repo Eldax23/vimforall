@@ -1,5 +1,7 @@
-mod grid;
+mod capture;
+mod detect;
 mod render;
+mod targets;
 
 use std::time::Duration;
 
@@ -25,7 +27,7 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use wayland_client::{
-    Connection, Proxy, QueueHandle,
+    Connection, EventQueue, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
 };
@@ -36,23 +38,28 @@ use wayland_protocols::wp::{
     },
     viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
-use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+use wayland_protocols_wlr::{
+    screencopy::v1::client::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+};
 
-use grid::Grid;
+use capture::{CaptureState, FrameData};
 use render::{Canvas, Text};
+use targets::Target;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 // Colors (0xAARRGGBB).
-const BACKDROP: u32 = 0x40_11111b;
-const GRID_LINE: u32 = 0x30_cdd6f4;
-const LABEL_BG: u32 = 0xee_f9e2af;
+const GRID_BACKDROP: u32 = 0x22_11111b;
+const GRID_LINE: u32 = 0x18_cdd6f4;
+const LABEL_SHADOW: u32 = 0x90_11111b;
+const LABEL_BG: u32 = 0xf2_f9e2af;
 const LABEL_FG: u32 = 0xff_11111b;
-const LABEL_TYPED: u32 = 0xff_8c7a4a;
-const CROSS: u32 = 0xcc_f38ba8;
-const HELP_BG: u32 = 0xdd_1e1e2e;
+const LABEL_TYPED: u32 = 0xff_a08c50;
+const CROSS: u32 = 0xdd_f38ba8;
+const HELP_BG: u32 = 0xe6_1e1e2e;
 const HELP_FG: u32 = 0xff_cdd6f4;
 
 const USAGE: &str = "\
@@ -61,38 +68,47 @@ vimforall - click anything with the keyboard
 USAGE: vimforall [OPTIONS]
 
 OPTIONS:
-  --instant        click as soon as a label is typed (skip refine mode)
-  --cell <PX>      target cell size in logical pixels (default 48)
+  --grid           start in grid mode instead of hint mode
+  --instant        always click as soon as a label is typed
+  --cell <PX>      grid cell size in logical pixels (default 48)
   --alphabet <S>   label characters (default asdfghjklqwertyuiopzxcvbnm)
+  --dump <FILE>    save a PNG of the screen with detected targets and exit
   -h, --help       show this help
 
-KEYS (grid):    type a label to jump there, Backspace to undo, Esc to quit
-KEYS (refine):  hjkl nudge, HJKL nudge more, Space/Enter/f left click,
+KEYS (hints):   type a label to click it, last letter UPPERCASE to refine first,
+                Tab switches to grid, Backspace undo, Esc quit
+KEYS (grid):    type a label to jump there and refine, UPPERCASE last letter clicks
+KEYS (refine):  hjkl nudge, HJKL nudge 2px, Space/Enter/f left click,
                 r right click, m middle click, d double click,
-                Backspace back to grid, Esc quit";
+                Backspace back, Esc quit";
 
 struct Opts {
+    grid: bool,
     instant: bool,
     cell: f64,
     alphabet: Vec<char>,
+    dump: Option<String>,
 }
 
 fn parse_args() -> Result<Opts> {
     let mut opts = Opts {
+        grid: false,
         instant: false,
         cell: 48.0,
-        alphabet: grid::DEFAULT_ALPHABET.chars().collect(),
+        alphabet: targets::DEFAULT_ALPHABET.chars().collect(),
+        dump: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--grid" => opts.grid = true,
             "--instant" => opts.instant = true,
-            "--cell" => {
-                opts.cell = args.next().context("--cell needs a value")?.parse()?;
-            }
+            "--cell" => opts.cell = args.next().context("--cell needs a value")?.parse()?,
+            "--dump" => opts.dump = Some(args.next().context("--dump needs a file")?),
             "--alphabet" => {
                 let s = args.next().context("--alphabet needs a value")?;
                 let mut chars: Vec<char> = s.to_lowercase().chars().collect();
+                chars.sort();
                 chars.dedup();
                 if chars.len() < 2 {
                     bail!("--alphabet needs at least 2 characters");
@@ -109,9 +125,15 @@ fn parse_args() -> Result<Opts> {
     Ok(opts)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Hints,
+    Grid,
+}
+
 #[derive(Clone, Copy)]
 enum Mode {
-    Grid,
+    Select,
     Refine { x: f64, y: f64 },
 }
 
@@ -130,6 +152,17 @@ fn main() {
     }
 }
 
+/// Name of niri's focused output, if niri is running.
+fn niri_focused_output() -> Option<String> {
+    let out = std::process::Command::new("niri")
+        .args(["msg", "--json", "focused-output"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let rest = &s[s.find("\"name\":\"")? + 8..];
+    Some(rest[..rest.find('"')?].to_string())
+}
+
 fn run() -> Result<()> {
     let opts = parse_args()?;
     let conn = Connection::connect_to_env().context("not running under Wayland?")?;
@@ -139,25 +172,13 @@ fn run() -> Result<()> {
     let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor missing")?;
     let layer_shell = LayerShell::bind(&globals, &qh).context("compositor lacks wlr-layer-shell")?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm missing")?;
-    let vptr_mgr: ZwlrVirtualPointerManagerV1 = globals
-        .bind(&qh, 1..=2, Noop)
-        .context("compositor lacks wlr-virtual-pointer, cannot click")?;
+    let vptr_mgr: Option<ZwlrVirtualPointerManagerV1> = globals.bind(&qh, 1..=2, Noop).ok();
+    let copy_mgr: Option<ZwlrScreencopyManagerV1> = globals.bind(&qh, 1..=3, Noop).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, Noop).ok();
     let frac_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, Noop).ok();
-
-    let surface = compositor.create_surface(&qh);
-    let viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, Noop));
-    let fscale = match (&frac_mgr, &viewport) {
-        (Some(m), Some(_)) => Some(m.get_fractional_scale(&surface, &qh, ScaleData)),
-        _ => None,
-    };
-
-    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("vimforall"), None);
-    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
-    layer.set_size(0, 0);
-    layer.commit();
+    if vptr_mgr.is_none() && opts.dump.is_none() {
+        bail!("compositor lacks wlr-virtual-pointer, cannot click");
+    }
 
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -165,9 +186,10 @@ fn run() -> Result<()> {
         output_state: OutputState::new(&globals, &qh),
         pool: SlotPool::new(1920 * 1080 * 4, &shm)?,
         shm,
-        layer: Some(layer),
-        viewport,
-        fscale,
+        cap: CaptureState::new(opts.dump.is_some()),
+        layer: None,
+        viewport: None,
+        fscale: None,
         keyboard: None,
         output: None,
         width: 0,
@@ -175,14 +197,60 @@ fn run() -> Result<()> {
         scale120: 120,
         configured: false,
         text: Text::load()?,
-        grid: Grid { cells: vec![] },
-        mode: Mode::Grid,
+        kind: if opts.grid { Kind::Grid } else { Kind::Hints },
+        hints: vec![],
+        targets: vec![],
+        mode: Mode::Select,
         typed: String::new(),
         last_time: 0,
         result: None,
         exit: false,
         opts,
     };
+    queue.roundtrip(&mut app)?;
+    queue.roundtrip(&mut app)?;
+
+    // The output to work on: niri's focused one, else the first.
+    let focused = niri_focused_output();
+    let outputs: Vec<_> = app.output_state.outputs().collect();
+    let output = outputs
+        .iter()
+        .find(|o| focused.is_some() && app.output_state.info(o).and_then(|i| i.name) == focused)
+        .or(outputs.first())
+        .cloned()
+        .context("no outputs")?;
+    let (lw, lh) = app
+        .output_state
+        .info(&output)
+        .and_then(|i| i.logical_size)
+        .context("output has no logical size")?;
+    app.output = Some(output.clone());
+
+    if app.kind == Kind::Hints || app.opts.dump.is_some() {
+        match &copy_mgr {
+            Some(mgr) => detect_targets(&mut app, &mut queue, mgr, &output, lw, lh)?,
+            None => eprintln!("vimforall: no wlr-screencopy, falling back to grid"),
+        }
+        if app.hints.is_empty() {
+            app.kind = Kind::Grid;
+        }
+    }
+    if app.opts.dump.is_some() {
+        return Ok(());
+    }
+
+    let surface = compositor.create_surface(&qh);
+    app.viewport = viewporter.as_ref().map(|v| v.get_viewport(&surface, &qh, Noop));
+    if let (Some(m), Some(_)) = (&frac_mgr, &app.viewport) {
+        app.fscale = Some(m.get_fractional_scale(&surface, &qh, ScaleData));
+    }
+    let layer = layer_shell.create_layer_surface(&qh, surface, Layer::Overlay, Some("vimforall"), Some(&output));
+    layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    layer.set_size(0, 0);
+    layer.commit();
+    app.layer = Some(layer);
 
     while !app.exit {
         queue.blocking_dispatch(&mut app)?;
@@ -201,6 +269,7 @@ fn run() -> Result<()> {
     queue.roundtrip(&mut app)?;
     std::thread::sleep(Duration::from_millis(30));
 
+    let vptr_mgr = vptr_mgr.expect("checked above");
     let vptr = if vptr_mgr.version() >= 2 {
         vptr_mgr.create_virtual_pointer_with_output(None, app.output.as_ref(), &qh, Noop)
     } else {
@@ -208,8 +277,8 @@ fn run() -> Result<()> {
     };
     let t = app.last_time;
     let (w, h) = (app.width.max(1), app.height.max(1));
-    let x = (click.x.round() as u32).min(w - 1);
-    let y = (click.y.round() as u32).min(h - 1);
+    let x = (click.x.round().max(0.0) as u32).min(w - 1);
+    let y = (click.y.round().max(0.0) as u32).min(h - 1);
     vptr.motion_absolute(t, x, y, w, h);
     vptr.frame();
     queue.roundtrip(&mut app)?;
@@ -226,12 +295,76 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Screenshots `output`, finds clickable-looking things and stores them as hint targets.
+fn detect_targets(
+    app: &mut App,
+    queue: &mut EventQueue<App>,
+    mgr: &ZwlrScreencopyManagerV1,
+    output: &wl_output::WlOutput,
+    lw: i32,
+    lh: i32,
+) -> Result<()> {
+    let qh = queue.handle();
+    let t0 = std::time::Instant::now();
+    let debug = std::env::var_os("VIMFORALL_DEBUG").is_some();
+    mgr.capture_output(0, output, &qh, FrameData);
+    while !app.cap.done {
+        queue.blocking_dispatch(app)?;
+    }
+    let Some(shot) = app.cap.shot.take() else {
+        eprintln!("vimforall: screen capture failed, falling back to grid");
+        return Ok(());
+    };
+    let scale = shot.w as f64 / lw.max(1) as f64;
+    let rects = detect::detect(&detect::Gray { data: &shot.gray, w: shot.w, h: shot.h }, scale);
+    let logical: Vec<_> = rects
+        .iter()
+        .map(|r| (r.x as f64 / scale, r.y as f64 / scale, r.w as f64 / scale, r.h as f64 / scale))
+        .filter(|&(x, y, _, _)| x < lw as f64 && y < lh as f64)
+        .collect();
+    app.hints = targets::from_rects(&logical, &app.opts.alphabet);
+    if debug {
+        eprintln!("capture+detect: {:?}, {} targets", t0.elapsed(), app.hints.len());
+    }
+
+    if let (Some(path), Some(mut rgb)) = (&app.opts.dump, shot.rgb) {
+        for r in &rects {
+            outline_rgb(&mut rgb, shot.w, shot.h, r);
+        }
+        let file = std::fs::File::create(path).with_context(|| format!("cannot create {path}"))?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), shot.w as u32, shot.h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&rgb)?;
+        println!("{} targets -> {path}", rects.len());
+    }
+    Ok(())
+}
+
+fn outline_rgb(rgb: &mut [u8], w: usize, h: usize, r: &detect::Rect) {
+    let mut put = |x: i32, y: i32| {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            let i = (y as usize * w + x as usize) * 3;
+            rgb[i..i + 3].copy_from_slice(&[255, 40, 80]);
+        }
+    };
+    for x in r.x - 1..=r.x + r.w {
+        put(x, r.y - 1);
+        put(x, r.y + r.h);
+    }
+    for y in r.y - 1..=r.y + r.h {
+        put(r.x - 1, y);
+        put(r.x + r.w, y);
+    }
+}
+
 struct App {
     registry_state: RegistryState,
     seat_state: SeatState,
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    cap: CaptureState,
     layer: Option<LayerSurface>,
     viewport: Option<WpViewport>,
     fscale: Option<WpFractionalScaleV1>,
@@ -244,7 +377,11 @@ struct App {
     scale120: u32,
     configured: bool,
     text: Text,
-    grid: Grid,
+    kind: Kind,
+    /// Detected targets (empty if detection failed or found nothing).
+    hints: Vec<Target>,
+    /// What is currently shown: `hints` or a grid.
+    targets: Vec<Target>,
     mode: Mode,
     typed: String,
     last_time: u32,
@@ -254,8 +391,12 @@ struct App {
 }
 
 impl App {
-    fn cell_size(&self) -> f64 {
-        self.grid.cells.first().map_or(self.opts.cell, |c| c.w.min(c.h))
+    fn rebuild_targets(&mut self) {
+        self.typed.clear();
+        self.targets = match self.kind {
+            Kind::Hints => self.hints.clone(),
+            Kind::Grid => targets::grid(self.width as f64, self.height as f64, self.opts.cell, &self.opts.alphabet),
+        };
     }
 
     fn on_key(&mut self, ev: &KeyEvent) {
@@ -266,15 +407,23 @@ impl App {
         }
         let ch = ev.utf8.as_deref().and_then(|s| s.chars().next());
         match self.mode {
-            Mode::Grid => {
-                if ev.keysym == Keysym::BackSpace {
+            Mode::Select => {
+                if ev.keysym == Keysym::Tab || ev.keysym == Keysym::ISO_Left_Tab {
+                    if !self.hints.is_empty() {
+                        self.kind = if self.kind == Kind::Hints { Kind::Grid } else { Kind::Hints };
+                        self.rebuild_targets();
+                    }
+                } else if ev.keysym == Keysym::BackSpace {
                     self.typed.pop();
                 } else if let Some(c) = ch.filter(|c| self.opts.alphabet.contains(&c.to_ascii_lowercase())) {
                     self.typed.push(c.to_ascii_lowercase());
-                    if !self.grid.has_prefix(&self.typed) {
+                    if !targets::has_prefix(&self.targets, &self.typed) {
                         self.typed.pop();
-                    } else if let Some((x, y)) = self.grid.find(&self.typed).map(|c| c.center()) {
-                        if self.opts.instant || c.is_ascii_uppercase() {
+                    } else if let Some((x, y)) = targets::find(&self.targets, &self.typed).map(|t| t.center()) {
+                        // Shift flips the default: hints click, grid refines.
+                        let click_now = self.opts.instant
+                            || (self.kind == Kind::Hints) != c.is_ascii_uppercase();
+                        if click_now {
                             self.click(x, y, BTN_LEFT, 1);
                             return;
                         }
@@ -283,12 +432,12 @@ impl App {
                 }
             }
             Mode::Refine { x, y } => {
-                let big = (self.cell_size() / 4.0).max(4.0);
+                let big = 12.0;
                 let small = 2.0;
                 let mv = |dx: f64, dy: f64| Mode::Refine { x: x + dx, y: y + dy };
                 match (ev.keysym, ch) {
                     (Keysym::BackSpace, _) => {
-                        self.mode = Mode::Grid;
+                        self.mode = Mode::Select;
                         self.typed.clear();
                     }
                     (Keysym::Return | Keysym::KP_Enter | Keysym::space, _) | (_, Some('f')) => {
@@ -313,7 +462,9 @@ impl App {
                 }
             }
         }
-        self.draw();
+        if !self.exit {
+            self.draw();
+        }
     }
 
     fn click(&mut self, x: f64, y: f64, button: u32, count: u32) {
@@ -336,43 +487,51 @@ impl App {
         };
 
         let mut cv = Canvas { buf, w: bw, h: bh };
-        cv.clear(BACKDROP);
         let text = &mut self.text;
-        let font_px = (14.0 * s) as f32;
+        let font_px = (11.5 * s) as f32;
+        let th = (text.ascent(font_px) + text.descent(font_px)) as f64;
+        let (pad_x, pad_y) = (3.0 * s, 1.0 * s);
 
         match self.mode {
-            Mode::Grid => {
-                for cell in &self.grid.cells {
-                    cv.rect(cell.x * s, cell.y * s, cell.w * s, 1.0, GRID_LINE);
-                    cv.rect(cell.x * s, cell.y * s, 1.0, cell.h * s, GRID_LINE);
-                    if !cell.label.starts_with(&self.typed) {
+            Mode::Select => {
+                cv.clear(if self.kind == Kind::Grid { GRID_BACKDROP } else { 0 });
+                for t in &self.targets {
+                    if self.kind == Kind::Grid {
+                        cv.rect(t.x * s, t.y * s, t.w * s, 1.0, GRID_LINE);
+                        cv.rect(t.x * s, t.y * s, 1.0, t.h * s, GRID_LINE);
+                    }
+                    if !t.label.starts_with(&self.typed) {
                         continue;
                     }
-                    let tw = text.width(&cell.label, font_px) as f64;
-                    let th = (text.ascent(font_px) + text.descent(font_px)) as f64;
-                    let pad = 3.0 * s;
-                    let (cx, cy) = cell.center();
-                    let bx = cx * s - tw / 2.0 - pad;
-                    let by = cy * s - th / 2.0 - pad / 2.0;
-                    cv.rect(bx, by, tw + pad * 2.0, th + pad, LABEL_BG);
+                    let tw = text.width(&t.label, font_px) as f64;
+                    let (pw, ph) = (tw + pad_x * 2.0, th + pad_y * 2.0);
+                    let (cx, cy) = t.center();
+                    let bx = match self.kind {
+                        Kind::Grid => cx * s - pw / 2.0,
+                        Kind::Hints => t.x * s - 2.0 * s,
+                    }
+                    .clamp(0.0, (bw as f64 - pw).max(0.0));
+                    let by = (cy * s - ph / 2.0).clamp(0.0, (bh as f64 - ph).max(0.0));
+                    cv.rounded_rect(bx - s, by - s, pw + 2.0 * s, ph + 2.0 * s, 4.0 * s, LABEL_SHADOW);
+                    cv.rounded_rect(bx, by, pw, ph, 3.0 * s, LABEL_BG);
                     let n = self.typed.len();
-                    let adv = cv.text(text, &cell.label[..n], font_px, bx + pad, by + pad / 2.0, LABEL_TYPED);
-                    cv.text(text, &cell.label[n..], font_px, bx + pad + adv, by + pad / 2.0, LABEL_FG);
+                    let adv = cv.text(text, &t.label[..n], font_px, bx + pad_x, by + pad_y, LABEL_TYPED);
+                    cv.text(text, &t.label[n..], font_px, bx + pad_x + adv, by + pad_y, LABEL_FG);
                 }
             }
             Mode::Refine { x, y } => {
+                cv.clear(0);
                 let (px, py) = (x * s, y * s);
-                cv.rect(0.0, py.floor(), bw as f64, 1.0 * s, CROSS & 0x55ffffff);
-                cv.rect(px.floor(), 0.0, 1.0 * s, bh as f64, CROSS & 0x55ffffff);
-                let r = 6.0 * s;
-                cv.rect(px - r, py - r, r * 2.0, r * 2.0, CROSS);
-                let help = "hjkl move  HJKL fine  space click  r right  m middle  d double  bksp back  esc quit";
+                cv.rect(0.0, py.floor(), bw as f64, s, CROSS & 0x60ffffff);
+                cv.rect(px.floor(), 0.0, s, bh as f64, CROSS & 0x60ffffff);
+                let r = 5.0 * s;
+                cv.rounded_rect(px - r, py - r, r * 2.0, r * 2.0, r, CROSS);
+                let help = "hjkl move · HJKL fine · space click · r right · m middle · d double · bksp back · esc quit";
                 let tw = text.width(help, font_px) as f64;
-                let th = (text.ascent(font_px) + text.descent(font_px)) as f64;
                 let pad = 8.0 * s;
                 let bx = (bw as f64 - tw) / 2.0 - pad;
                 let by = bh as f64 - th - pad * 4.0;
-                cv.rect(bx, by, tw + pad * 2.0, th + pad * 2.0, HELP_BG);
+                cv.rounded_rect(bx, by, tw + pad * 2.0, th + pad * 2.0, 6.0 * s, HELP_BG);
                 cv.text(text, help, font_px, bx + pad, by + pad, HELP_FG);
             }
         }
@@ -425,9 +584,7 @@ impl CompositorHandler for App {
     }
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, output: &wl_output::WlOutput) {
-        self.output = Some(output.clone());
-    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
 }
 
@@ -453,8 +610,7 @@ impl LayerShellHandler for App {
         if (w, h) != (self.width, self.height) {
             self.width = w;
             self.height = h;
-            self.grid = Grid::new(w as f64, h as f64, self.opts.cell, &self.opts.alphabet);
-            self.typed.clear();
+            self.rebuild_targets();
         }
         self.configured = true;
         self.draw();

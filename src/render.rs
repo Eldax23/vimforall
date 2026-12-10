@@ -93,6 +93,25 @@ impl Canvas<'_> {
         }
     }
 
+    /// Filled rectangle with rounded corners of radius `r`.
+    pub fn rounded_rect(&mut self, x: f64, y: f64, w: f64, h: f64, r: f64, color: Color) {
+        let (x0, y0) = (x.round() as i32, y.round() as i32);
+        let (x1, y1) = ((x + w).round() as i32, (y + h).round() as i32);
+        let r = r.min(w / 2.0).min(h / 2.0);
+        for py in y0.max(0)..y1.min(self.h) {
+            for px in x0.max(0)..x1.min(self.w) {
+                let (fx, fy) = (px as f64 + 0.5, py as f64 + 0.5);
+                let cx = fx.clamp(x + r, x + w - r);
+                let cy = fy.clamp(y + r, y + h - r);
+                let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                let cov = (r - d + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend(px, py, color, (cov * 255.0) as u8);
+                }
+            }
+        }
+    }
+
     /// Draws `s` with its top-left corner at (x, y). Returns the advance width.
     pub fn text(&mut self, text: &mut Text, s: &str, px: f32, x: f64, y: f64, color: Color) -> f64 {
         let baseline = y as f32 + text.ascent(px);
